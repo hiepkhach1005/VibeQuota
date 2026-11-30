@@ -103,7 +103,7 @@ def light_theme() -> bool:
 LIGHT = light_theme()
 FG, DIM = ("#000000", "#707070") if LIGHT else ("#ffffff", "#9a9a9a")
 APP = "VibeQuota"
-VERSION = "1.0.9"  # keep in step with the release tag (1.0.9): the updater compares the two
+VERSION = "1.0.10"  # keep in step with the release tag (1.0.10): the updater compares the two
 REPO = "hiepkhach1005/VibeQuota"
 UPDATE_EVERY_MS = 6 * 3600 * 1000
 
@@ -174,7 +174,7 @@ HOVER_ROWS = ("Messages", "Lines added", "Lines removed", "Sessions", "Requests"
 HOVER_SERVER_ROWS = ("Messages", "Lines added", "Lines removed", "Threads", "Input", "Output", "Cache read",
                      "Total tokens")  # what Codex Analytics reports
 HOVER_BLOCKS = (("local", "This machine (local logs) table"), ("server", "Account (server) table"),
-                ("models", "Model (7 days)"), ("tools", "Top tools (7 days)"))
+                ("models", "Model (today / 7 days)"), ("tools", "Top tools (7 days)"))
 # Spending limit for Codex with an API key (no subscription limits there): over it, Codex is locked out
 DEFAULT_LIMIT = {"on": True, "kind": "cost", "period": "today", "value": 3.0, "kill": True}  # $3 a day until changed
 LIMIT_PERIODS = [("today", "Today"), ("month", "This month"), ("7d", "Last 7 days"), ("30d", "Last 30 days")]
@@ -946,9 +946,16 @@ def popup_segments(key: str, d: dict | None, st: dict | None, ui: dict | None = 
     if "tools" in hidden and st:
         st = {**st, "7d": {**st["7d"], "top_tools": []}}
     if st and st["7d"]["top_models"]:
-        line((f"{'Model (7 days)':<22}{'Tokens':>9}{'Cost':>10}", "head"))
+        # Same rows as before (the 7-day top models), with today's tokens / cost beside them: no extra height.
+        today = st["today"].get("models") or {}
+        line((f"{'Model':<20}", "head"), (f"{'Today':>16}", "head"), ("   ", ""), (f"{'7 days':>16}", "head"))
         for m in st["7d"]["top_models"]:
-            line((f"{m['name'][:22]:<22}{human(m['tokens']):>9}{'$' + format(m['cost'], ',.2f'):>10}", ""))
+            t = today.get(m["name"])
+            line((f"{m['name'][:20]:<20}", ""),
+                 (f"{human(t['tokens']) if t else '–':>7}", "dim"),
+                 (f"{'$' + format(t['cost'], ',.2f') if t else '':>9}", "cost" if t else "dim"),
+                 ("   ", ""),
+                 (f"{human(m['tokens']):>7}", "dim"), (f"{'$' + format(m['cost'], ',.2f'):>9}", "cost"))
         line(("", ""))
     if st and st["7d"]["top_tools"]:
         line(("Top tools (7 days)", "head"))

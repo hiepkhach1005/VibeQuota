@@ -7,9 +7,16 @@ PRICES = {'gpt-5': (1.25, 0.125, 1.25, 10.0), 'gpt-5-codex': (1.25, 0.125, 1.25,
 _CACHE = {}  # (source, path) -> {mtime, size, offset, head, parser, recs}
 
 
-# Token Watch's "-long-context" tier, per 1M (input, cached, cache_write, output). A session/model whose request
-# context ever exceeds LONG_CONTEXT_TOKENS is priced at this tier for the whole session, as Token Watch does.
+# Long-context tier, per 1M (input, cached, cache_write, output). It applies per request: only a request whose
+# prompt exceeds the model's threshold is billed at this tier (as the providers bill it), not the whole session.
 LONG_CONTEXT_TOKENS = 272_000
+LONG_CONTEXT_THRESHOLDS = {"claude-haiku-5-5": 100_000, "claude-haiku-5.5": 100_000}  # others: LONG_CONTEXT_TOKENS
+
+
+def _long_threshold(model):
+    m = (model or "").lower()
+    k = next((k for k in sorted(LONG_CONTEXT_THRESHOLDS, key=len, reverse=True) if m.startswith(k)), None)
+    return LONG_CONTEXT_THRESHOLDS[k] if k else LONG_CONTEXT_TOKENS
 LONG_PRICES = {
     "gpt-6-luna": (0.2, 0.02, 0.25, 0.75), "gpt-6-sol": (4.0, 0.4, 5.0, 15.0), "gpt-6.1-sol": (4.0, 0.2, 5.0, 15.0),
     "gpt-6.1-terra": (2.0, 0.1, 2.5, 7.5), "gpt-6.2-sol": (4.0, 0.2, 5.0, 15.0), "gpt-6.2-astra": (16.0, 0.8, 20.0, 60.0), "gpt-6-astra": (20.0, 2.0, 25.0, 75.0), "gpt-6-cyber": (40.0, 4.0, 50.0, 150.0),
@@ -82,7 +89,8 @@ def claude_dir():
 
 # Parsers keep their state between calls, so a growing log is read from where the last read stopped
 # (byte offset) instead of from the start every refresh; only appended lines are fed to them.
-# record: (ts, sid, model, input, output, cache_read, cache_write, tools_list, dedup_key, context_tokens)
+# record: (ts, sid, model, input, output, cache_read, cache_write, tools_list, dedup_key, context_tokens, cache_write_1h)
+# cache_write_1h is the part of cache_write written to the 1-hour cache, billed at 2x input instead of 1.25x.
 class _ClaudeParser:
     def __init__(self, path):
         self.sid = os.path.basename(path)
@@ -113,11 +121,14 @@ class _ClaudeParser:
             tools = [b.get("name") or "unknown" for b in (m.get("content") or [])
                      if isinstance(b, dict) and b.get("type") == "tool_use"]
             key = (m.get("id"), d.get("requestId")) if m.get("id") and d.get("requestId") else None
+            cw = u.get("cache_creation_input_tokens") or 0
+            cw1h = min((u.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0, cw)
             self.recs.append((ts, d.get("sessionId") or self.sid, model,
                               u.get("input_tokens") or 0, u.get("output_tokens") or 0,
                               u.get("cache_read_input_tokens") or 0,
-                              u.get("cache_creation_input_tokens") or 0, tools, key,
-                              0))  # Token Watch measures context only for Codex, so no long-context tier here
+                              cw, tools, key,
+                              (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) + cw,  # prompt size
+                              cw1h))
         except Exception:
             pass
 
@@ -168,7 +179,7 @@ class _CodexParser:
     def __init__(self, path):
         self.sid = os.path.basename(path)
         self.model = "unknown"
-        self.prev = (0, 0, 0)  # input, cached, output (cumulative)
+        self.prev = (0, 0, 0, 0)  # input, cached, output, cache_write (cumulative)
         self.pending = []
         self.recs = []
         self.rate = None  # (ts, rate_limits dict) of the newest token_count that carried one
@@ -236,27 +247,34 @@ class _CodexParser:
                     return
                 tu = info.get("total_token_usage")
                 lu = info.get("last_token_usage")
+                def usage(x):
+                    return (x.get("input_tokens") or 0, x.get("cached_input_tokens") or 0,
+                            x.get("output_tokens") or 0, x.get("cache_write_input_tokens") or 0)
                 if isinstance(tu, dict):
-                    cur = (tu.get("input_tokens") or 0, tu.get("cached_input_tokens") or 0,
-                           tu.get("output_tokens") or 0)
+                    cur = usage(tu)
                     if cur == self.prev:
                         return  # duplicate event
-                    if sum(cur) < sum(self.prev):  # totals went back: a new/reset counter, take it as a delta
+                    if isinstance(lu, dict):
+                        # last_token_usage is this request alone. The total cannot be used for the first event of
+                        # a forked/resumed session: it already holds the history copied from the parent file.
+                        dl = usage(lu)
+                    elif sum(cur) < sum(self.prev):  # totals went back: a new/reset counter, take it as a delta
                         dl = cur
                     else:
                         dl = tuple(max(a - b, 0) for a, b in zip(cur, self.prev))
                     self.prev = cur
                 elif isinstance(lu, dict):
-                    dl = (lu.get("input_tokens") or 0, lu.get("cached_input_tokens") or 0,
-                          lu.get("output_tokens") or 0)
+                    dl = usage(lu)
                 else:
                     return
-                inp, cached, out = dl
+                inp, cached, out, cw = dl
                 if inp + out <= 0:
                     return
                 cached = min(max(cached, 0), inp)
+                cw = min(max(cw, 0), inp - cached)  # input_tokens includes cached and cache-written tokens
                 ctx = (lu or {}).get("input_tokens") or 0
-                self.recs.append((ts, self.sid, self.model, inp - cached, out, cached, 0, self.pending, None, ctx))
+                self.recs.append((ts, self.sid, self.model, inp - cached - cw, out, cached, cw, self.pending, None,
+                                  ctx, 0))
                 self.pending = []
         except Exception:
             pass
@@ -356,20 +374,19 @@ def stats(source):
         del _CACHE[k]
     events = [r for r in allrecs if r[0] == "E"]
     allrecs = sorted((r for r in allrecs if r[0] != "E"), key=lambda r: r[0])
-    long_ctx = {(r[1], r[2]) for r in allrecs if r[9] > LONG_CONTEXT_TOKENS}
     out = {}
     for name, start in periods:
         r = _empty()
         sess, models, tools, seen = set(), {}, {}, set()
-        for ts, sid, model, i, o, cr, cw, tl, key, _ctx in allrecs:
+        for ts, sid, model, i, o, cr, cw, tl, key, ctx, cw1h in allrecs:
             if ts < start or ts > now + 3600:
                 continue
             if key is not None:
                 if key in seen:
                     continue
                 seen.add(key)
-            pr = _price(model, (sid, model) in long_ctx)
-            cost = ((i * pr[0] + cr * pr[1] + cw * pr[2] + o * pr[3]) / 1e6) if pr else 0.0
+            pr = _price(model, ctx > _long_threshold(model))
+            cost = ((i * pr[0] + cr * pr[1] + (cw - cw1h) * pr[2] + cw1h * pr[0] * 2 + o * pr[3]) / 1e6) if pr else 0.0
             if not pr:
                 r["unpriced"] += 1  # cost counted as 0: the estimate is low (Token Watch's "no mapped price")
             sess.add(sid)
@@ -394,6 +411,7 @@ def stats(source):
         r["total"] = r["input"] + r["output"] + r["cache_read"] + r["cache_write"]
         r["top_models"] = [{"name": n, "tokens": v[0], "cost": v[1]} for n, v in
                            sorted(models.items(), key=lambda x: (-x[1][1], -x[1][0]))[:3]]
+        r["models"] = {n: {"name": n, "tokens": v[0], "cost": v[1]} for n, v in models.items()}
         r["top_tools"] = sorted(tools.items(), key=lambda x: -x[1])[:5]
         out[name] = r
     return out
