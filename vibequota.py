@@ -103,7 +103,7 @@ def light_theme() -> bool:
 LIGHT = light_theme()
 FG, DIM = ("#000000", "#707070") if LIGHT else ("#ffffff", "#9a9a9a")
 APP = "VibeQuota"
-VERSION = "1.0.10"  # keep in step with the release tag (1.0.10): the updater compares the two
+VERSION = "1.0.11"  # keep in step with the release tag (1.0.11): the updater compares the two
 REPO = "hiepkhach1005/VibeQuota"
 UPDATE_EVERY_MS = 6 * 3600 * 1000
 
@@ -165,6 +165,7 @@ CACHE = SETTINGS.with_name("last_quota.json")  # last good quota per tool, shown
 DEFAULT_FONT = {"family": "Tahoma", "size": 10, "bold": False, "italic": False,
                 "refresh": 60,  # seconds; Claude quota is fetched less often, see CLAUDE_EVERY
                 "autostart": True, "autoupdate": True, "remaining": False,
+                "hover_stacked": False,  # hover columns side by side, or stacked: Codex, Claude, Codex accounts
                 # hover rows / blocks turned off in Settings; by default the server table shows only lines added and tokens
                 "hover_hidden": ["server:Messages", "server:Lines removed", "server:Threads", "server:Input",
                                  "server:Output", "server:Cache read"]}
@@ -174,7 +175,8 @@ HOVER_ROWS = ("Messages", "Lines added", "Lines removed", "Sessions", "Requests"
 HOVER_SERVER_ROWS = ("Messages", "Lines added", "Lines removed", "Threads", "Input", "Output", "Cache read",
                      "Total tokens")  # what Codex Analytics reports
 HOVER_BLOCKS = (("local", "This machine (local logs) table"), ("server", "Account (server) table"),
-                ("models", "Model (today / 7 days)"), ("tools", "Top tools (7 days)"))
+                ("models", "Model (today / 7 days)"), ("tools", "Top tools (7 days)"),
+                ("codex_accounts", "Codex accounts"))
 # Spending limit for Codex with an API key (no subscription limits there): over it, Codex is locked out
 DEFAULT_LIMIT = {"on": True, "kind": "cost", "period": "today", "value": 3.0, "kill": True}  # $3 a day until changed
 LIMIT_PERIODS = [("today", "Today"), ("month", "This month"), ("7d", "Last 7 days"), ("30d", "Last 30 days")]
@@ -1032,6 +1034,7 @@ class App:
         set_autostart(cfg["autostart"])
         self.v_autoupdate = tk.BooleanVar(value=cfg["autoupdate"])
         self.hidden = [h for h in cfg.get("hover_hidden") or [] if isinstance(h, str)]
+        self.v_stacked = tk.BooleanVar(value=cfg["hover_stacked"])
         # only a limit the user saved in the dialog counts; otherwise the current defaults apply
         self.limits = {}
         for k in SOURCES:
@@ -1222,7 +1225,7 @@ class App:
                "autostart": self.v_autostart.get(), "autoupdate": self.v_autoupdate.get(),
                "remaining": self.v_remaining.get(),
                **{f"{k}_limit": dict(v) for k, v in self.limits.items()},
-               "hover_hidden": list(self.hidden)}
+               "hover_hidden": list(self.hidden), "hover_stacked": self.v_stacked.get()}
         self.cfg = cfg
         self.tray.update_menu()
         SETTINGS.parent.mkdir(parents=True, exist_ok=True)
@@ -1427,12 +1430,18 @@ class App:
 
         hov = ttk.LabelFrame(dlg, text="Hover shows")
         hov.grid(row=0, column=1, sticky="nsew", padx=(5, 10), pady=(10, 4))
+        v_layout = tk.StringVar(value="Stacked" if self.v_stacked.get() else "Side by side")
+        lay = ttk.Frame(hov)
+        lay.grid(row=0, column=0, columnspan=2, sticky="w", padx=10, pady=(4, 6))
+        ttk.Label(lay, text="Layout").pack(side="left", padx=(0, 8))
+        ttk.Combobox(lay, textvariable=v_layout, values=["Side by side", "Stacked"], state="readonly",
+                     width=14).pack(side="left")
         shown = {}
-        for i, (key, label) in enumerate(HOVER_BLOCKS):
+        for i, (key, label) in enumerate(HOVER_BLOCKS, start=1):
             shown[key] = tk.BooleanVar(value=key not in self.hidden)
             ttk.Checkbutton(hov, text=label, variable=shown[key]).grid(row=i, column=0, columnspan=2,
                                                                        sticky="w", padx=10, pady=2)
-        base = len(HOVER_BLOCKS)  # rows chosen apart for each table: one column each
+        base = len(HOVER_BLOCKS) + 1  # rows chosen apart for each table: one column each
         for col, (table, title, labels) in enumerate((("local", "Local table rows", HOVER_ROWS),
                                                       ("server", "Server table rows", HOVER_SERVER_ROWS))):
             ttk.Label(hov, text=title).grid(row=base, column=col, sticky="w", padx=10, pady=(8, 2))
@@ -1456,6 +1465,7 @@ class App:
                 set_autostart(v_auto.get())
             self.v_autoupdate.set(v_upd.get())
             self.hidden = [k for k, v in shown.items() if not v.get()]
+            self.v_stacked.set(v_layout.get() == "Stacked")
             self.apply_font()  # saves everything and resizes the widget
             self.show_numbers()
             if every_changed:
@@ -1669,7 +1679,7 @@ class App:
                             ("Sign in to the Codex CLI / app, or to Claude Code (or set an API key),", ""),
                             ("\n", ""), ("then click here to refresh.", "")])
         extra = self.data.get("codex_extra")
-        if extra and extra.get("accounts"):  # only when ~/.codex/auth_*.json exist
+        if extra and extra.get("accounts") and "codex_accounts" not in self.hidden:  # only when ~/.codex/auth_*.json exist
             columns.append(codex_extra_segments(extra["accounts"], extra.get("updated")))
         for i, segs in enumerate(columns):
             text = "".join(t for t, _ in segs)
@@ -1702,7 +1712,10 @@ class App:
             # the bigger title font makes the text a little taller than its line count, so a tk.Text would
             # scroll by that bit on the mouse wheel: the hover never scrolls
             w.bind("<MouseWheel>", lambda e: "break")
-            w.grid(row=0, column=i, sticky="ns", padx=(1 if i == 0 else 0, 1), pady=1)
+            if self.cfg.get("hover_stacked"):  # Codex, then Claude, then Codex accounts, top to bottom
+                w.grid(row=i, column=0, sticky="ew", padx=1, pady=(1 if i == 0 else 0, 1))
+            else:
+                w.grid(row=0, column=i, sticky="ns", padx=(1 if i == 0 else 0, 1), pady=1)
             if i < len(self.sources):  # every tool's column has its spending-limit bell
                 self.add_bell(self.sources[i], w, bg, fs)
         self.tip.update_idletasks()
